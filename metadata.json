@@ -1,0 +1,6 @@
+{
+  "name": "Atelier 3D — Estudio de Personajes",
+  "description": "Entorno de desarrollo 3D en Three.js y React para modelar, riggear, animar y exportar personajes humanos listos para videojuegos.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
