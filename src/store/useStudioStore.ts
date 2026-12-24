@@ -3,6 +3,7 @@ import {
   AnimationId,
   CameraPresetId,
   DockTabId,
+  ExternalAnimationSummary,
   IKTargetId,
   LightingPresetId,
   MaterialModeId,
@@ -10,6 +11,13 @@ import {
   ToastMessage,
   ViewModeId,
 } from '../types/studio';
+import {
+  SOFIA_PROXY_DEFAULT_MORPHS,
+  SofiaProxyMorphs,
+  SofiaProxyOutfitId,
+} from '../characters/buildSofiaFromOlgaProxy';
+
+export type SofiaEditableMorphs = Omit<SofiaProxyMorphs, 'blink_L' | 'blink_R'>;
 
 interface StudioState {
   // Multi-model slots / apartados
@@ -23,6 +31,10 @@ interface StudioState {
   loadProgress: number;
   loadingLabel: string;
   loadError: string | null;
+
+  // External retargetable animations (FBX / GLB clips)
+  externalAnims: ExternalAnimationSummary[];
+  activeExternalAnimId: string | null;
 
   // Playback state (mirrors active slot)
   animation: AnimationId;
@@ -52,6 +64,13 @@ interface StudioState {
   showRuler: boolean;
   ikTarget: IKTargetId;
 
+  // Modular Sofía controls (active when slot is sofia or sofia-stylized)
+  sofiaOutfit: SofiaProxyOutfitId;
+  sofiaShowGlasses: boolean;
+  sofiaShowEarrings: boolean;
+  sofiaShowHair: boolean;
+  sofiaMorphs: SofiaEditableMorphs;
+
   // Studio lighting & camera
   lighting: LightingPresetId;
   cameraPreset: CameraPresetId;
@@ -77,7 +96,9 @@ interface StudioState {
   // Actions — loading
   setLoadingModel: (loading: boolean, progress?: number, label?: string, error?: string | null) => void;
 
-  // Actions — playback
+  // Actions — playback & external animations
+  setExternalAnims: (anims: ExternalAnimationSummary[]) => void;
+  selectExternalAnim: (animId: string) => void;
   setAnimation: (animation: AnimationId) => void;
   setEmbeddedClipIndex: (index: number) => void;
   setPlaying: (playing: boolean) => void;
@@ -105,6 +126,14 @@ interface StudioState {
   setShowWireframe: (show: boolean) => void;
   setShowRuler: (show: boolean) => void;
   setIKTarget: (target: IKTargetId) => void;
+
+  // Actions — modular Sofía
+  setSofiaOutfit: (outfit: SofiaProxyOutfitId) => void;
+  setSofiaShowGlasses: (show: boolean) => void;
+  setSofiaShowEarrings: (show: boolean) => void;
+  setSofiaShowHair: (show: boolean) => void;
+  setSofiaMorph: (name: keyof SofiaEditableMorphs, value: number) => void;
+  resetSofiaMorphs: () => void;
 
   // Actions — studio & UI
   setLighting: (preset: LightingPresetId) => void;
@@ -134,6 +163,9 @@ export const useStudioStore = create<StudioState>((set) => ({
   loadingLabel: 'Preparando estudio 3D…',
   loadError: null,
 
+  externalAnims: [],
+  activeExternalAnimId: null,
+
   animation: 'original',
   embeddedClipIndex: 0,
   isPlaying: true,
@@ -157,12 +189,28 @@ export const useStudioStore = create<StudioState>((set) => ({
   showRuler: true,
   ikTarget: 'none',
 
+  sofiaOutfit: 'pastel',
+  sofiaShowGlasses: true,
+  sofiaShowEarrings: true,
+  sofiaShowHair: true,
+  sofiaMorphs: {
+    height_compact: SOFIA_PROXY_DEFAULT_MORPHS.height_compact,
+    hips_curve: SOFIA_PROXY_DEFAULT_MORPHS.hips_curve,
+    glutes_volume: SOFIA_PROXY_DEFAULT_MORPHS.glutes_volume,
+    torso_short: SOFIA_PROXY_DEFAULT_MORPHS.torso_short,
+    torso_width: SOFIA_PROXY_DEFAULT_MORPHS.torso_width,
+    head_round: SOFIA_PROXY_DEFAULT_MORPHS.head_round,
+    smile_soft: SOFIA_PROXY_DEFAULT_MORPHS.smile_soft,
+    brows_warm: SOFIA_PROXY_DEFAULT_MORPHS.brows_warm,
+    mouth_open: SOFIA_PROXY_DEFAULT_MORPHS.mouth_open,
+  },
+
   lighting: 'claro',
   cameraPreset: 'trescuartos',
   cameraRequestId: 0,
   autoTurntable: false,
 
-  activeTab: 'animacion',
+  activeTab: 'sofia',
   dockCollapsed: false,
   showGuide: false,
   showAnimationsDrawer: false,
@@ -178,6 +226,7 @@ export const useStudioStore = create<StudioState>((set) => ({
         slots,
         activeSlotId: active?.id ?? null,
         animation: active?.animation ?? s.animation,
+        activeExternalAnimId: active?.activeExternalAnimId ?? s.activeExternalAnimId,
         embeddedClipIndex: active?.embeddedClipIndex ?? 0,
         modelHeight: active?.height ?? s.modelHeight,
         modelYawOffset: active?.yawOffset ?? s.modelYawOffset,
@@ -191,10 +240,12 @@ export const useStudioStore = create<StudioState>((set) => ({
       return {
         activeSlotId: slotId,
         animation: active.animation,
+        activeExternalAnimId: active.activeExternalAnimId,
         embeddedClipIndex: active.embeddedClipIndex,
         modelHeight: active.height,
         modelYawOffset: active.yawOffset,
         ikTarget: 'none',
+        activeTab: slotId !== 'sofia' && slotId !== 'sofia-stylized' && s.activeTab === 'sofia' ? 'animacion' : s.activeTab,
       };
     }),
 
@@ -213,6 +264,24 @@ export const useStudioStore = create<StudioState>((set) => ({
       loadProgress: progress ?? s.loadProgress,
       loadingLabel: label ?? s.loadingLabel,
       loadError: error,
+    })),
+
+  setExternalAnims: (externalAnims) => set({ externalAnims }),
+
+  selectExternalAnim: (animId) =>
+    set((s) => ({
+      animation: 'external',
+      activeExternalAnimId: animId,
+      isPlaying: true,
+      gameMode: false,
+      scrubTarget: null,
+      slots: s.slots.map((sl) =>
+        s.syncCompareAnimations && s.viewMode === 'comparar'
+          ? { ...sl, animation: 'external', activeExternalAnimId: animId }
+          : sl.id === s.activeSlotId
+            ? { ...sl, animation: 'external', activeExternalAnimId: animId }
+            : sl,
+      ),
     })),
 
   setAnimation: (animation) =>
@@ -296,6 +365,32 @@ export const useStudioStore = create<StudioState>((set) => ({
       gameMode: ikTarget !== 'none' ? false : s.gameMode,
       viewMode: ikTarget !== 'none' ? 'individual' : s.viewMode,
     })),
+
+  setSofiaOutfit: (sofiaOutfit) => set({ sofiaOutfit }),
+  setSofiaShowGlasses: (sofiaShowGlasses) => set({ sofiaShowGlasses }),
+  setSofiaShowEarrings: (sofiaShowEarrings) => set({ sofiaShowEarrings }),
+  setSofiaShowHair: (sofiaShowHair) => set({ sofiaShowHair }),
+  setSofiaMorph: (name, value) =>
+    set((s) => ({
+      sofiaMorphs: {
+        ...s.sofiaMorphs,
+        [name]: Math.max(0, Math.min(1, value)),
+      },
+    })),
+  resetSofiaMorphs: () =>
+    set({
+      sofiaMorphs: {
+        height_compact: SOFIA_PROXY_DEFAULT_MORPHS.height_compact,
+        hips_curve: SOFIA_PROXY_DEFAULT_MORPHS.hips_curve,
+        glutes_volume: SOFIA_PROXY_DEFAULT_MORPHS.glutes_volume,
+        torso_short: SOFIA_PROXY_DEFAULT_MORPHS.torso_short,
+        torso_width: SOFIA_PROXY_DEFAULT_MORPHS.torso_width,
+        head_round: SOFIA_PROXY_DEFAULT_MORPHS.head_round,
+        smile_soft: SOFIA_PROXY_DEFAULT_MORPHS.smile_soft,
+        brows_warm: SOFIA_PROXY_DEFAULT_MORPHS.brows_warm,
+        mouth_open: SOFIA_PROXY_DEFAULT_MORPHS.mouth_open,
+      },
+    }),
 
   setLighting: (lighting) => set({ lighting }),
   triggerCameraPreset: (cameraPreset) =>

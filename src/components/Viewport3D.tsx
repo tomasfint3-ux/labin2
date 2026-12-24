@@ -40,9 +40,9 @@ export function Viewport3D({ onEngineReady }: Viewport3DProps) {
     e.preventDefault();
     setDraggingFile(false);
     const files = e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
-    const glbs = files.filter((f) => /\.(glb|gltf)$/i.test(f.name));
-    if (glbs.length > 0) {
-      void engineRef.current?.importExternalFiles(glbs);
+    const supported = files.filter((f) => /\.(glb|gltf|fbx|vrm|zip|png|jpe?g|webp)$/i.test(f.name));
+    if (supported.length > 0) {
+      void engineRef.current?.importExternalFiles(supported);
     }
   };
 
@@ -62,7 +62,7 @@ export function Viewport3D({ onEngineReady }: Viewport3DProps) {
         >
           <Upload className="mb-2 h-8 w-8 text-blue-600" />
           <p className="font-display text-base font-semibold text-slate-900">
-            Suelta uno o varios archivos .GLB / .GLTF para crear sus apartados
+            Suelta archivos .GLB / .GLTF / .FBX / .VRM / .ZIP para crear sus apartados
           </p>
         </div>
       )}

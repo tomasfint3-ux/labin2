@@ -10,6 +10,7 @@ import {
   Play,
   RotateCcw,
   Ruler,
+  SlidersHorizontal,
 } from 'lucide-react';
 import {
   ANIMATION_LIST,
@@ -19,17 +20,31 @@ import {
   LightingPresetId,
   MaterialModeId,
 } from '../types/studio';
-import { useStudioStore } from '../store/useStudioStore';
+import { SOFIA_PROXY_DEFAULT_MORPHS } from '../characters/buildSofiaFromOlgaProxy';
+import { SofiaEditableMorphs, useStudioStore } from '../store/useStudioStore';
 
 interface ControlDockProps {
   onExportJSON: () => void;
 }
 
 const TABS: Array<{ id: DockTabId; label: string; icon: typeof Play }> = [
+  { id: 'sofia', label: 'Sofía', icon: SlidersHorizontal },
   { id: 'animacion', label: 'Animación', icon: Play },
   { id: 'materiales', label: 'Materiales', icon: Palette },
   { id: 'rig', label: 'Rig e IK', icon: Bone },
   { id: 'estudio', label: 'Estudio', icon: Camera },
+];
+
+const SOFIA_MORPH_CONTROLS: Array<{ key: keyof SofiaEditableMorphs; label: string }> = [
+  { key: 'height_compact', label: 'Compacta' },
+  { key: 'hips_curve', label: 'Cadera' },
+  { key: 'glutes_volume', label: 'Glúteos' },
+  { key: 'torso_short', label: 'Tronco corto' },
+  { key: 'torso_width', label: 'Tronco ancho' },
+  { key: 'head_round', label: 'Cabeza' },
+  { key: 'smile_soft', label: 'Sonrisa' },
+  { key: 'brows_warm', label: 'Cejas cálidas' },
+  { key: 'mouth_open', label: 'Boca' },
 ];
 
 const MATERIAL_MODES: Array<{ id: MaterialModeId; label: string }> = [
@@ -73,8 +88,13 @@ const IK_TARGETS: Array<{ id: IKTargetId; label: string }> = [
 export function ControlDock({ onExportJSON }: ControlDockProps) {
   const s = useStudioStore();
   const activeSlot = s.slots.find((sl) => sl.id === s.activeSlotId) ?? s.slots[0] ?? null;
+  const isSofiaActive = activeSlot?.id === 'sofia' || activeSlot?.id === 'sofia-stylized';
   const modelMeta = activeSlot?.meta ?? null;
   const isDark = s.lighting === 'dramatico';
+  const visibleTabs = isSofiaActive ? TABS : TABS.filter((t) => t.id !== 'sofia');
+  const morphsDirty = SOFIA_MORPH_CONTROLS.some(
+    (c) => Math.abs(s.sofiaMorphs[c.key] - SOFIA_PROXY_DEFAULT_MORPHS[c.key]) > 0.005,
+  );
 
   const panelBg = isDark ? 'rgba(18, 22, 30, 0.94)' : 'rgba(252, 253, 255, 0.94)';
   const borderClass = isDark ? 'border-white/12' : 'border-slate-900/10';
@@ -123,7 +143,7 @@ export function ControlDock({ onExportJSON }: ControlDockProps) {
         >
           <div className={`flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2 sm:px-4 ${borderClass}`}>
             <nav className="studio-scroll flex min-w-0 items-center gap-1 overflow-x-auto" aria-label="Categorías">
-            {TABS.map((tab) => {
+            {visibleTabs.map((tab) => {
               const Icon = tab.icon;
               const active = s.activeTab === tab.id;
               return (
@@ -160,10 +180,134 @@ export function ControlDock({ onExportJSON }: ControlDockProps) {
         </div>
 
         <div className="px-4 py-3">
+          {s.activeTab === 'sofia' && isSofiaActive && (
+            <div className="flex flex-col gap-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className={`mr-1 text-xs ${textMuted}`}>Outfit</span>
+                  <button
+                    type="button"
+                    onClick={() => s.setSofiaOutfit('pastel')}
+                    className={`h-8 cursor-pointer rounded-lg border px-3 text-xs font-medium whitespace-nowrap transition-colors ${
+                      s.sofiaOutfit === 'pastel' ? chipActive : chipIdle
+                    }`}
+                  >
+                    Pastel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => s.setSofiaOutfit('nasa')}
+                    className={`h-8 cursor-pointer rounded-lg border px-3 text-xs font-medium whitespace-nowrap transition-colors ${
+                      s.sofiaOutfit === 'nasa' ? chipActive : chipIdle
+                    }`}
+                  >
+                    Traje NASA
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => s.setSofiaOutfit('none')}
+                    className={`h-8 cursor-pointer rounded-lg border px-3 text-xs font-medium whitespace-nowrap transition-colors ${
+                      s.sofiaOutfit === 'none' ? chipActive : chipIdle
+                    }`}
+                  >
+                    Base
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className={`mr-1 text-xs ${textMuted}`}>Capas</span>
+                  <button
+                    type="button"
+                    onClick={() => s.setSofiaShowHair(!s.sofiaShowHair)}
+                    className={`h-8 cursor-pointer rounded-lg border px-3 text-xs font-medium whitespace-nowrap transition-colors ${
+                      s.sofiaShowHair ? chipActive : chipIdle
+                    }`}
+                  >
+                    Pelo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => s.setSofiaShowGlasses(!s.sofiaShowGlasses)}
+                    className={`h-8 cursor-pointer rounded-lg border px-3 text-xs font-medium whitespace-nowrap transition-colors ${
+                      s.sofiaShowGlasses ? chipActive : chipIdle
+                    }`}
+                  >
+                    Gafas rosas
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => s.setSofiaShowEarrings(!s.sofiaShowEarrings)}
+                    className={`h-8 cursor-pointer rounded-lg border px-3 text-xs font-medium whitespace-nowrap transition-colors ${
+                      s.sofiaShowEarrings ? chipActive : chipIdle
+                    }`}
+                  >
+                    Aretes coral
+                  </button>
+                </div>
+
+                {morphsDirty && (
+                  <button
+                    type="button"
+                    onClick={s.resetSofiaMorphs}
+                    className={`inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border px-2.5 text-xs transition-colors ${chipIdle}`}
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    <span>Restablecer</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-3 gap-x-4 gap-y-2 pt-0.5 sm:grid-cols-5 lg:grid-cols-9">
+                {SOFIA_MORPH_CONTROLS.map((ctrl) => {
+                  const value = s.sofiaMorphs[ctrl.key];
+                  return (
+                    <label key={ctrl.key} className="flex flex-col gap-1 text-[11px]">
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="truncate font-medium whitespace-nowrap">{ctrl.label}</span>
+                        <span className={`font-mono text-[10px] tabular-nums ${textMuted}`}>
+                          {Math.round(value * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        value={value}
+                        onChange={(e) => s.setSofiaMorph(ctrl.key, Number(e.target.value))}
+                        className={`studio-slider w-full ${trackColor}`}
+                      />
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {s.activeTab === 'animacion' && (
             <div className="flex flex-col gap-3">
               <div className="studio-scroll flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                {s.externalAnims.map((ext) => {
+                  const active = !s.gameMode && s.animation === 'external' && s.activeExternalAnimId === ext.id;
+                  return (
+                    <button
+                      key={ext.id}
+                      type="button"
+                      onClick={() => s.selectExternalAnim(ext.id)}
+                      title={`${ext.category} · ${ext.duration.toFixed(1)}s`}
+                      className={`h-8 shrink-0 cursor-pointer rounded-lg border px-3 text-xs font-medium whitespace-nowrap transition-colors focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:outline-none ${
+                        active ? chipActive : chipIdle
+                      }`}
+                    >
+                      {ext.label}
+                    </button>
+                  );
+                })}
+                {s.externalAnims.length > 0 && (
+                  <span className={`mx-0.5 h-5 w-px shrink-0 ${isDark ? 'bg-white/14' : 'bg-slate-900/12'}`} aria-hidden="true" />
+                )}
                 {ANIMATION_LIST.map((clip) => {
+                  if (clip.id === 'external') return null;
                   const hasEmbedded = (modelMeta?.animations.length ?? 0) > 0;
                   if (clip.id === 'original' && !hasEmbedded) return null;
                   const active = !s.gameMode && s.animation === clip.id;

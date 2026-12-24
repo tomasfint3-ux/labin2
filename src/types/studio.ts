@@ -1,4 +1,5 @@
 export type AnimationId =
+  | 'external'
   | 'original'
   | 'idle'
   | 'walk'
@@ -15,7 +16,7 @@ export type LightingPresetId = 'claro' | 'dramatico' | 'atardecer';
 
 export type CameraPresetId = 'trescuartos' | 'frente' | 'perfil' | 'espalda' | 'retrato';
 
-export type DockTabId = 'animacion' | 'materiales' | 'rig' | 'estudio';
+export type DockTabId = 'sofia' | 'animacion' | 'materiales' | 'rig' | 'estudio';
 
 export type IKTargetId = 'none' | 'rightHand' | 'leftHand' | 'rightFoot' | 'leftFoot' | 'head';
 
@@ -28,7 +29,7 @@ export interface AnimationMeta {
 }
 
 export const ANIMATION_LIST: AnimationMeta[] = [
-  { id: 'original', label: 'Original GLB', shortDesc: 'Animación incluida en el archivo' },
+  { id: 'original', label: 'Original', shortDesc: 'Animación incluida en el archivo' },
   { id: 'idle', label: 'Reposo', shortDesc: 'Respiración y cambio de peso' },
   { id: 'walk', label: 'Caminar', shortDesc: 'Ciclo de marcha humano' },
   { id: 'run', label: 'Correr', shortDesc: 'Zancada atlética inclinada' },
@@ -38,6 +39,15 @@ export const ANIMATION_LIST: AnimationMeta[] = [
   { id: 'combat', label: 'Combate', shortDesc: 'Guardia dinámica de acción' },
   { id: 'rest', label: 'Pose base', shortDesc: 'Postura de referencia del rig' },
 ];
+
+export interface ExternalAnimationSummary {
+  id: string;
+  label: string;
+  category: string;
+  source: 'builtin' | 'upload';
+  duration: number;
+  boneCount: number;
+}
 
 export interface LoadedModelMeta {
   name: string;
@@ -57,6 +67,7 @@ export interface ModelSlotSummary {
   isBuiltIn: boolean;
   meta: LoadedModelMeta;
   animation: AnimationId;
+  activeExternalAnimId: string | null;
   embeddedClipIndex: number;
   height: number;
   yawOffset: number;

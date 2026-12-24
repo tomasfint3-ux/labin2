@@ -3,25 +3,44 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
+import { type VRM, VRMUtils } from '@pixiv/three-vrm';
 import {
   AnimationId,
   CameraPresetId,
+  ExternalAnimationSummary,
   IKTargetId,
   LightingPresetId,
   MaterialModeId,
   ModelSlotSummary,
 } from '../types/studio';
+import { BUILT_IN_ANIMATIONS } from './animationRegistry';
 import { _scratchQuat, _scratchVec3, _scratchVec3B, applyDampedLookAt, solveTwoBoneIK, SpringValue } from './kinematics';
 import {
   exportCharacterConfigJSON,
   exportCharacterGLB,
+  loadAnimationSourceFromUrl,
+  loadAnimationSourcesFromFile,
   LoadedGLBResult,
+  loadFBXFromFile,
+  loadFBXFromUrl,
   loadGLBFromFile,
   loadGLBFromUrl,
+  loadModelsFromZipFile,
+  loadVRMFromFile,
 } from './loaders';
 import { MixamoPoseDriver } from './mixamoPoseDriver';
 import { BUILT_IN_MODELS } from './modelRegistry';
 import { CharacterPhysicsWorld } from './physics';
+import {
+  captureRigRestSnapshot,
+  createExternalAnimationSource,
+  ExternalAnimationSource,
+  retargetClipToRig,
+  RigRestSnapshot,
+} from './retargeter';
+import { createSofiaProceduralBase, SofiaProceduralHandle } from '../characters/createSofiaProceduralBase';
+import { SofiaProxyHandle } from '../characters/buildSofiaFromOlgaProxy';
+import { remapMixamoClipToVRM } from '../characters/retargetMixamoVrm';
 import { createStudioTextures, StudioTextureSet } from './textures';
 import { useStudioStore } from '../store/useStudioStore';
 
@@ -39,19 +58,24 @@ interface ModelSlotInstance {
   category: string;
   isBuiltIn: boolean;
   loaded: LoadedGLBResult;
+  vrm?: VRM;
   anchor: THREE.Group;
   pedestalRing: THREE.Mesh;
   pedestalMat: THREE.MeshBasicMaterial;
   contactShadow: THREE.Mesh;
   mixer: THREE.AnimationMixer | null;
   embeddedAction: THREE.AnimationAction | null;
+  rigRest: RigRestSnapshot;
+  retargetedCache: Map<string, THREE.AnimationClip>;
   poseDriver: MixamoPoseDriver | null;
   skeletonHelper: THREE.SkeletonHelper | null;
   jointMarkers: THREE.Mesh[];
   wireframeOverlays: THREE.Mesh[];
   originalMaterials: Map<THREE.Mesh, THREE.Material | THREE.Material[]>;
+  originalColors: Map<THREE.Material, THREE.Color>;
   toonMaterials: Map<THREE.Mesh, THREE.MeshToonMaterial | THREE.MeshToonMaterial[]>;
   animation: AnimationId;
+  activeExternalAnimId: string | null;
   embeddedClipIndex: number;
   height: number;
   yawOffset: number;
@@ -109,10 +133,15 @@ export class StudioEngine {
   private readonly shadowPlaneGeo: THREE.BufferGeometry;
   private readonly shadowPlaneMat: THREE.MeshBasicMaterial;
 
-  // Multi-model slots
+  // Multi-model slots & retargetable external animations
   private slots: ModelSlotInstance[] = [];
   private activeSlotId: string | null = null;
   private uploadCounter = 0;
+  private externalAnims: ExternalAnimationSource[] = [];
+  private sofiaHandle: SofiaProceduralHandle | null = null;
+  private sofiaProxyHandle: SofiaProxyHandle | null = null;
+  private sofiaBaseWarmGlow = 0.22;
+  private elapsedTime = 0;
 
   // Interactive IK target handles
   private readonly ikHandles: Record<Exclude<IKTargetId, 'none'>, THREE.Mesh>;
@@ -410,7 +439,14 @@ export class StudioEngine {
         this.handleGameModeChange(state.gameMode);
       }
 
-      if (state.animation !== prev.animation && !state.gameMode) {
+      if (state.activeExternalAnimId && (state.activeExternalAnimId !== prev.activeExternalAnimId || (state.animation === 'external' && prev.animation !== 'external')) && !state.gameMode) {
+        if (state.viewMode === 'comparar' && state.syncCompareAnimations) {
+          this.slots.forEach((sl) => this.playSlotExternalAnimation(sl, state.activeExternalAnimId!));
+        } else {
+          const active = this.getActiveSlot();
+          if (active) this.playSlotExternalAnimation(active, state.activeExternalAnimId);
+        }
+      } else if (state.animation !== prev.animation && !state.gameMode) {
         if (state.viewMode === 'comparar' && state.syncCompareAnimations) {
           this.slots.forEach((sl) => this.applyAnimationToSlot(sl, state.animation));
         } else {
@@ -436,6 +472,52 @@ export class StudioEngine {
         const active = this.getActiveSlot();
         if (active) active.yawOffset = state.modelYawOffset;
       }
+
+      if (this.sofiaHandle) {
+        if (state.sofiaOutfit !== prev.sofiaOutfit) {
+          this.sofiaHandle.setOutfit(state.sofiaOutfit === 'none' ? 'none' : 'pastel');
+        }
+        if (state.sofiaShowGlasses !== prev.sofiaShowGlasses || state.sofiaShowEarrings !== prev.sofiaShowEarrings) {
+          this.sofiaHandle.setAccessories({
+            glasses: state.sofiaShowGlasses,
+            earrings: state.sofiaShowEarrings,
+          });
+        }
+        if (state.sofiaMorphs !== prev.sofiaMorphs) {
+          this.sofiaHandle.setMorph('height_compact', state.sofiaMorphs.height_compact);
+          this.sofiaHandle.setMorph('hips_curve', state.sofiaMorphs.hips_curve);
+          this.sofiaHandle.setMorph('torso_width', state.sofiaMorphs.torso_width);
+          this.sofiaHandle.setMorph('head_round', state.sofiaMorphs.head_round);
+        }
+      }
+
+      if (this.sofiaProxyHandle) {
+        if (state.sofiaOutfit !== prev.sofiaOutfit) {
+          this.sofiaProxyHandle.setOutfit(state.sofiaOutfit);
+        }
+        if (
+          state.sofiaShowGlasses !== prev.sofiaShowGlasses ||
+          state.sofiaShowEarrings !== prev.sofiaShowEarrings ||
+          state.sofiaShowHair !== prev.sofiaShowHair
+        ) {
+          this.sofiaProxyHandle.setAccessories({
+            glasses: state.sofiaShowGlasses,
+            earrings: state.sofiaShowEarrings,
+            hair: state.sofiaShowHair,
+          });
+        }
+        if (state.sofiaMorphs !== prev.sofiaMorphs) {
+          this.sofiaProxyHandle.setMorph('height_compact', state.sofiaMorphs.height_compact);
+          this.sofiaProxyHandle.setMorph('hips_curve', state.sofiaMorphs.hips_curve);
+          this.sofiaProxyHandle.setMorph('glutes_volume', state.sofiaMorphs.glutes_volume);
+          this.sofiaProxyHandle.setMorph('torso_short', state.sofiaMorphs.torso_short);
+          this.sofiaProxyHandle.setMorph('torso_width', state.sofiaMorphs.torso_width);
+          this.sofiaProxyHandle.setMorph('head_round', state.sofiaMorphs.head_round);
+          this.sofiaProxyHandle.setMorph('smile_soft', state.sofiaMorphs.smile_soft);
+          this.sofiaProxyHandle.setMorph('brows_warm', state.sofiaMorphs.brows_warm);
+          this.sofiaProxyHandle.setMorph('mouth_open', state.sofiaMorphs.mouth_open);
+        }
+      }
     });
 
     void this.loadBuiltInModels();
@@ -456,6 +538,7 @@ export class StudioEngine {
       isBuiltIn: s.isBuiltIn,
       meta: s.loaded.meta,
       animation: s.animation,
+      activeExternalAnimId: s.activeExternalAnimId,
       embeddedClipIndex: s.embeddedClipIndex,
       height: s.height,
       yawOffset: s.yawOffset,
@@ -463,20 +546,67 @@ export class StudioEngine {
     useStudioStore.getState().setSlots(summaries, this.activeSlotId);
   }
 
+  private syncExternalAnimsToStore(): void {
+    const summaries: ExternalAnimationSummary[] = this.externalAnims.map((a) => ({
+      id: a.id,
+      label: a.label,
+      category: a.category,
+      source: a.source,
+      duration: a.duration,
+      boneCount: a.boneCount,
+    }));
+    useStudioStore.getState().setExternalAnims(summaries);
+  }
+
   private async loadBuiltInModels(): Promise<void> {
     const store = useStudioStore.getState();
     store.setLoadingModel(true, 5, 'Cargando modelos base…', null);
 
+    // Load built-in models FIRST so Sofia (Proxy Modificada, 81/81 bones untouched) is primary active slot
     for (let i = 0; i < BUILT_IN_MODELS.length; i++) {
       const spec = BUILT_IN_MODELS[i];
       try {
-        const result = await loadGLBFromUrl(spec.url, this.maxAnisotropy, spec.label, (pct) => {
+        const onProgress = (pct: number) => {
           if (!this.isDisposed) {
             const totalPct = Math.round(((i + pct / 100) / BUILT_IN_MODELS.length) * 100);
             useStudioStore.getState().setLoadingModel(true, totalPct, `Cargando ${spec.label}…`, null);
           }
-        });
+        };
+        const isFbx = spec.format === 'fbx' || /\.fbx$/i.test(spec.url);
+        const result = isFbx
+          ? await loadFBXFromUrl(
+              spec.url,
+              this.maxAnisotropy,
+              spec.label,
+              spec.resourcePath,
+              onProgress,
+              spec.defaultHeight ?? 1.82,
+              spec.pbrHints,
+              spec.bodySculpt,
+              spec.sofiaProxyMod,
+            )
+          : await loadGLBFromUrl(spec.url, this.maxAnisotropy, spec.label, onProgress, spec.defaultHeight ?? 1.82);
         if (this.isDisposed) return;
+
+        if (result.sofiaProxyHandle) {
+          this.sofiaProxyHandle = result.sofiaProxyHandle;
+          this.sofiaProxyHandle.setOutfit(store.sofiaOutfit);
+          this.sofiaProxyHandle.setAccessories({
+            glasses: store.sofiaShowGlasses,
+            earrings: store.sofiaShowEarrings,
+            hair: store.sofiaShowHair,
+          });
+          this.sofiaProxyHandle.setMorph('height_compact', store.sofiaMorphs.height_compact);
+          this.sofiaProxyHandle.setMorph('hips_curve', store.sofiaMorphs.hips_curve);
+          this.sofiaProxyHandle.setMorph('glutes_volume', store.sofiaMorphs.glutes_volume);
+          this.sofiaProxyHandle.setMorph('torso_short', store.sofiaMorphs.torso_short);
+          this.sofiaProxyHandle.setMorph('torso_width', store.sofiaMorphs.torso_width);
+          this.sofiaProxyHandle.setMorph('head_round', store.sofiaMorphs.head_round);
+          this.sofiaProxyHandle.setMorph('smile_soft', store.sofiaMorphs.smile_soft);
+          this.sofiaProxyHandle.setMorph('brows_warm', store.sofiaMorphs.brows_warm);
+          this.sofiaProxyHandle.setMorph('mouth_open', store.sofiaMorphs.mouth_open);
+        }
+
         const inst = this.createSlotInstance(
           spec.id,
           spec.label,
@@ -497,7 +627,59 @@ export class StudioEngine {
       }
     }
 
+    // Keep the procedural Sofia base available as a comparison slot right after the modified proxy
+    try {
+      this.sofiaHandle = createSofiaProceduralBase(this.maxAnisotropy);
+      this.sofiaHandle.setOutfit(store.sofiaOutfit === 'none' ? 'none' : 'pastel');
+      this.sofiaHandle.setAccessories({
+        glasses: store.sofiaShowGlasses,
+        earrings: store.sofiaShowEarrings,
+      });
+      this.sofiaHandle.setMorph('height_compact', store.sofiaMorphs.height_compact);
+      this.sofiaHandle.setMorph('hips_curve', store.sofiaMorphs.hips_curve);
+      this.sofiaHandle.setMorph('torso_width', store.sofiaMorphs.torso_width);
+      this.sofiaHandle.setMorph('head_round', store.sofiaMorphs.head_round);
+      const sofiaInst = this.createSlotInstance(
+        'sofia-stylized',
+        'Sofia (Procedural)',
+        'Alternativa · 1.50 m',
+        true,
+        this.sofiaHandle.loaded,
+        1.5,
+        0,
+      );
+      this.slots.push(sofiaInst);
+    } catch (err) {
+      console.error('Failed creating procedural Sofia base:', err);
+    }
+    this.applyLighting(store.lighting);
+
     if (this.isDisposed) return;
+
+    // Load built-in external FBX animations and apply the first one directly onto all loaded models
+    for (const animSpec of BUILT_IN_ANIMATIONS) {
+      try {
+        const animSrc = await loadAnimationSourceFromUrl(
+          animSpec.id,
+          animSpec.label,
+          animSpec.category,
+          animSpec.url,
+          animSpec.format,
+          animSpec.inPlace ?? true,
+        );
+        if (this.isDisposed) return;
+        this.externalAnims.push(animSrc);
+      } catch (err) {
+        console.warn(`Could not load animation ${animSpec.url}:`, err);
+      }
+    }
+    this.syncExternalAnimsToStore();
+
+    if (this.externalAnims.length > 0) {
+      const defaultAnimId = this.externalAnims[0].id;
+      this.slots.forEach((sl) => this.playSlotExternalAnimation(sl, defaultAnimId));
+    }
+
     this.syncSlotsToStore();
     const active = this.getActiveSlot();
     if (active) this.updateClipDurationForSlot(active);
@@ -509,43 +691,184 @@ export class StudioEngine {
   }
 
   public async importExternalFiles(files: File[]): Promise<void> {
-    const valid = files.filter((f) => /\.(glb|gltf)$/i.test(f.name));
+    const modelFiles = files.filter((f) => /\.(glb|gltf|fbx|vrm|zip)$/i.test(f.name));
+    const textureFiles = files.filter((f) => /\.(png|jpe?g|webp)$/i.test(f.name));
+    if (modelFiles.length === 0) return;
+
+    const store = useStudioStore.getState();
+    store.setLoadingModel(true, 20, `Importando ${modelFiles.length} ${modelFiles.length === 1 ? 'archivo' : 'archivos'}…`, null);
+
+    let addedModels = 0;
+    let addedAnims = 0;
+    let lastAddedAnimId: string | null = null;
+    for (let i = 0; i < modelFiles.length; i++) {
+      const file = modelFiles[i];
+      try {
+        // Handle .zip archives containing FBX/GLB + textures
+        if (/\.zip$/i.test(file.name)) {
+          store.setLoadingModel(true, Math.round(((i + 0.3) / modelFiles.length) * 100), `Descomprimiendo ${file.name}…`, null);
+          const extracted = await loadModelsFromZipFile(file, this.maxAnisotropy);
+          if (this.isDisposed) return;
+          for (const item of extracted) {
+            if (item.loaded.meshes.length === 0 && item.loaded.animations.length > 0) {
+              item.loaded.animations.forEach((clip, idx) => {
+                const id = `anim-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+                const src = createExternalAnimationSource(id, item.label, 'ZIP subido', 'upload', item.loaded.modelScene, clip, true);
+                this.externalAnims.push(src);
+                lastAddedAnimId = id;
+                addedAnims += 1;
+              });
+              continue;
+            }
+            this.uploadCounter += 1;
+            const id = `upload-${this.uploadCounter}-${Date.now()}`;
+            const inst = this.createSlotInstance(id, item.label, item.category, false, item.loaded, 1.8, 0);
+            this.slots.push(inst);
+            this.activeSlotId = inst.id;
+            const curExtId = store.activeExternalAnimId ?? this.externalAnims[0]?.id ?? null;
+            if (curExtId) this.playSlotExternalAnimation(inst, curExtId);
+            addedModels += 1;
+          }
+          store.setLoadingModel(true, Math.round(((i + 1) / modelFiles.length) * 100), `Importando ${file.name}…`, null);
+          continue;
+        }
+
+        const isVrm = /\.vrm$/i.test(file.name);
+        const isFbx = /\.fbx$/i.test(file.name);
+        const loadedVrm = isVrm ? await loadVRMFromFile(file, this.maxAnisotropy, 1.5) : null;
+        const result = loadedVrm
+          ? loadedVrm
+          : isFbx
+            ? await loadFBXFromFile(file, this.maxAnisotropy, textureFiles)
+            : await loadGLBFromFile(file, this.maxAnisotropy);
+        if (this.isDisposed) return;
+
+        // Smart auto-detection: animation-only files (0 meshes, >=1 clip) are retargeted onto loaded models!
+        if (!isVrm && result.meshes.length === 0 && result.animations.length > 0) {
+          const baseLabel = file.name.replace(/\.(glb|gltf|fbx)$/i, '').replace(/[_-]+/g, ' ').trim();
+          result.animations.forEach((clip, idx) => {
+            const label = result.animations.length > 1 ? `${baseLabel} ${idx + 1}` : baseLabel || `Animación ${idx + 1}`;
+            const id = `anim-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+            const src = createExternalAnimationSource(
+              id,
+              label,
+              isFbx ? 'FBX subido' : 'GLB subido',
+              'upload',
+              result.modelScene,
+              clip,
+              true,
+            );
+            this.externalAnims.push(src);
+            lastAddedAnimId = id;
+            addedAnims += 1;
+          });
+          store.setLoadingModel(true, Math.round(((i + 1) / modelFiles.length) * 100), `Importando ${file.name}…`, null);
+          continue;
+        }
+
+        this.uploadCounter += 1;
+        const cleanLabel = result.meta.name || file.name.replace(/\.(glb|gltf|fbx|vrm)$/i, '').replace(/[_-]+/g, ' ').trim();
+        const id = `upload-${this.uploadCounter}-${Date.now()}`;
+        const category = isVrm ? 'VRM · Spring Bones' : isFbx ? 'FBX subido' : 'Subido por ti';
+        const defaultHeight = isVrm ? 1.5 : 1.82;
+        const inst = this.createSlotInstance(
+          id,
+          cleanLabel || `Modelo ${this.uploadCounter}`,
+          category,
+          false,
+          result,
+          defaultHeight,
+          0,
+          loadedVrm?.vrm,
+        );
+        this.slots.push(inst);
+        this.activeSlotId = inst.id;
+
+        // Automatically apply the currently active external animation onto the newly imported model!
+        const curExtId = store.activeExternalAnimId ?? this.externalAnims[0]?.id ?? null;
+        if (curExtId) {
+          this.playSlotExternalAnimation(inst, curExtId);
+        }
+
+        addedModels += 1;
+        store.setLoadingModel(true, Math.round(((i + 1) / modelFiles.length) * 100), `Importando ${file.name}…`, null);
+      } catch (err) {
+        console.error(err);
+        const msg = err instanceof Error && err.message ? err.message : `No se pudo cargar "${file.name}"`;
+        store.showToast(msg, 'error');
+      }
+    }
+
+    if (this.isDisposed) return;
+    store.setLoadingModel(false, 100, '', null);
+    if (addedAnims > 0) {
+      this.syncExternalAnimsToStore();
+      if (lastAddedAnimId) {
+        store.selectExternalAnim(lastAddedAnimId);
+        this.slots.forEach((sl) => this.playSlotExternalAnimation(sl, lastAddedAnimId!));
+      }
+      store.showToast(
+        addedAnims === 1 ? 'Animación añadida y aplicada a tus modelos' : `${addedAnims} animaciones añadidas`,
+        'success',
+      );
+    }
+    if (addedModels > 0) {
+      this.syncSlotsToStore();
+      if (this.slots.length >= 2 && store.viewMode === 'individual' && addedModels > 1) {
+        store.setViewMode('comparar');
+      }
+      const active = this.getActiveSlot();
+      if (active) this.updateClipDurationForSlot(active);
+      store.showToast(
+        addedModels === 1 ? 'Modelo añadido a un nuevo apartado' : `${addedModels} modelos añadidos en apartados separados`,
+        'success',
+      );
+    }
+  }
+
+  public async importAnimationFiles(files: File[]): Promise<void> {
+    const valid = files.filter((f) => /\.(fbx|glb|gltf)$/i.test(f.name));
     if (valid.length === 0) return;
 
     const store = useStudioStore.getState();
-    store.setLoadingModel(true, 20, `Importando ${valid.length} ${valid.length === 1 ? 'modelo' : 'modelos'}…`, null);
+    store.setLoadingModel(true, 20, `Cargando ${valid.length} ${valid.length === 1 ? 'animación' : 'animaciones'}…`, null);
 
     let added = 0;
+    let lastId: string | null = null;
     for (let i = 0; i < valid.length; i++) {
       const file = valid[i];
       try {
-        const result = await loadGLBFromFile(file, this.maxAnisotropy);
+        const sources = await loadAnimationSourcesFromFile(file);
         if (this.isDisposed) return;
-        this.uploadCounter += 1;
-        const cleanLabel = file.name.replace(/\.(glb|gltf)$/i, '').replace(/[_-]+/g, ' ').trim();
-        const id = `upload-${this.uploadCounter}-${Date.now()}`;
-        const inst = this.createSlotInstance(id, cleanLabel || `Modelo ${this.uploadCounter}`, 'Subido por ti', false, result, 1.82, 0);
-        this.slots.push(inst);
-        this.activeSlotId = inst.id;
-        added += 1;
-        store.setLoadingModel(true, Math.round(((i + 1) / valid.length) * 100), `Importando ${file.name}…`, null);
+        for (const src of sources) {
+          this.externalAnims.push(src);
+          lastId = src.id;
+          added += 1;
+        }
+        store.setLoadingModel(true, Math.round(((i + 1) / valid.length) * 100), `Procesando ${file.name}…`, null);
       } catch (err) {
         console.error(err);
-        store.showToast(`No se pudo cargar "${file.name}"`, 'error');
+        const msg = err instanceof Error && err.message ? err.message : `No se pudo leer "${file.name}"`;
+        store.showToast(msg, 'error');
       }
     }
 
     if (this.isDisposed) return;
     store.setLoadingModel(false, 100, '', null);
     if (added > 0) {
-      this.syncSlotsToStore();
-      if (this.slots.length >= 2 && store.viewMode === 'individual' && valid.length > 1) {
-        store.setViewMode('comparar');
+      this.syncExternalAnimsToStore();
+      if (lastId) {
+        if (store.viewMode === 'comparar' && store.syncCompareAnimations) {
+          this.slots.forEach((sl) => this.playSlotExternalAnimation(sl, lastId!));
+        } else {
+          const active = this.getActiveSlot();
+          if (active) this.playSlotExternalAnimation(active, lastId);
+        }
+        store.selectExternalAnim(lastId);
       }
-      const active = this.getActiveSlot();
-      if (active) this.updateClipDurationForSlot(active);
+      this.syncSlotsToStore();
       store.showToast(
-        added === 1 ? 'Modelo añadido a un nuevo apartado' : `${added} modelos añadidos en apartados separados`,
+        added === 1 ? 'Animación lista y aplicada al personaje' : `${added} animaciones listas`,
         'success',
       );
     }
@@ -579,6 +902,7 @@ export class StudioEngine {
     loaded: LoadedGLBResult,
     defaultHeight: number,
     defaultYawOffset: number,
+    vrm?: VRM,
   ): ModelSlotInstance {
     const anchor = new THREE.Group();
     anchor.name = `SlotAnchor_${id}`;
@@ -605,18 +929,31 @@ export class StudioEngine {
     this.scene.add(anchor);
 
     const originalMaterials = new Map<THREE.Mesh, THREE.Material | THREE.Material[]>();
+    const originalColors = new Map<THREE.Material, THREE.Color>();
     const toonMaterials = new Map<THREE.Mesh, THREE.MeshToonMaterial | THREE.MeshToonMaterial[]>();
     const wireframeOverlays: THREE.Mesh[] = [];
 
     loaded.meshes.forEach((mesh) => {
       mesh.userData.slotId = id;
       originalMaterials.set(mesh, mesh.material);
+      const matsArr = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      matsArr.forEach((rm) => {
+        const std = rm as THREE.MeshStandardMaterial;
+        if (std?.color && !originalColors.has(rm)) {
+          originalColors.set(rm, std.color.clone());
+        }
+      });
 
       const buildToon = (raw: THREE.Material) => {
         const std = raw as THREE.MeshStandardMaterial;
         return new THREE.MeshToonMaterial({
           color: std.color ? std.color.clone() : new THREE.Color(0xffffff),
+          vertexColors: Boolean(std.vertexColors),
           map: std.map ?? null,
+          alphaMap: std.alphaMap ?? null,
+          transparent: Boolean(std.transparent),
+          alphaTest: std.alphaTest ?? 0,
+          side: std.side,
           gradientMap: this.textures.toonGradient,
         });
       };
@@ -661,12 +998,14 @@ export class StudioEngine {
       });
     }
 
+    // Capture clean rest pose BEFORE any AnimationMixer or poseDriver touches bone transforms!
+    const rigRest = captureRigRestSnapshot(loaded.rootWrapper, loaded.bones);
     const poseDriver = new MixamoPoseDriver(loaded.rootWrapper, loaded.bones);
-    const mixer = loaded.animations.length > 0 ? new THREE.AnimationMixer(loaded.modelScene) : null;
+    const mixer = new THREE.AnimationMixer(loaded.rootWrapper);
 
     const initialAnim: AnimationId = loaded.animations.length > 0 ? 'original' : 'idle';
     let embeddedAction: THREE.AnimationAction | null = null;
-    if (initialAnim === 'original' && mixer) {
+    if (initialAnim === 'original' && loaded.animations.length > 0) {
       const clip = loaded.animations[0];
       embeddedAction = mixer.clipAction(clip);
       embeddedAction.reset().setLoop(THREE.LoopRepeat, Infinity).setEffectiveWeight(1).play();
@@ -678,19 +1017,24 @@ export class StudioEngine {
       category,
       isBuiltIn,
       loaded,
+      vrm,
       anchor,
       pedestalRing,
       pedestalMat,
       contactShadow,
       mixer,
       embeddedAction,
+      rigRest,
+      retargetedCache: new Map(),
       poseDriver,
       skeletonHelper,
       jointMarkers,
       wireframeOverlays,
       originalMaterials,
+      originalColors,
       toonMaterials,
       animation: initialAnim,
+      activeExternalAnimId: null,
       embeddedClipIndex: 0,
       height: defaultHeight,
       yawOffset: defaultYawOffset,
@@ -709,16 +1053,62 @@ export class StudioEngine {
     slot.wireframeOverlays.forEach((w) => w.parent?.remove(w));
     if (slot.mixer) slot.mixer.stopAllAction();
 
-    slot.loaded.meshes.forEach((m) => m.geometry?.dispose());
-    slot.originalMaterials.forEach((mat) => {
-      if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
-      else mat.dispose();
-    });
+    if (slot.vrm) {
+      VRMUtils.deepDispose(slot.vrm.scene);
+    } else {
+      slot.loaded.meshes.forEach((m) => m.geometry?.dispose());
+      slot.originalMaterials.forEach((mat) => {
+        if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
+        else mat.dispose();
+      });
+    }
     slot.toonMaterials.forEach((mat) => {
       if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
       else mat.dispose();
     });
     slot.pedestalMat.dispose();
+  }
+
+  private playSlotExternalAnimation(slot: ModelSlotInstance, animId: string): void {
+    const source = this.externalAnims.find((a) => a.id === animId);
+    if (!source || !slot.mixer) return;
+
+    let clip = slot.retargetedCache.get(animId);
+    if (!clip) {
+      let retargeted: THREE.AnimationClip | null = null;
+      if (slot.vrm) {
+        const vrmHips = slot.vrm.humanoid.getNormalizedBoneNode('hips');
+        const vrmHipsY = vrmHips ? vrmHips.position.y || 0.85 : 0.85;
+        const srcHipsY = Math.max(source.rest.hipsRestHeight, 0.01);
+        const mapped = remapMixamoClipToVRM(source.clip, slot.vrm.humanoid, {
+          hipsHeightScale: vrmHipsY / srcHipsY,
+          inPlace: source.inPlace,
+        });
+        if (mapped.tracks.length > 0) retargeted = mapped;
+      }
+      if (!retargeted) {
+        retargeted = retargetClipToRig(source, slot.rigRest);
+      }
+      if (!retargeted) {
+        useStudioStore.getState().showToast(
+          `El esqueleto de "${slot.label}" no coincide con "${source.label}"`,
+          'error',
+        );
+        return;
+      }
+      clip = retargeted;
+      slot.retargetedCache.set(animId, clip);
+    }
+
+    slot.animation = 'external';
+    slot.activeExternalAnimId = animId;
+    slot.mixer.stopAllAction();
+    const action = slot.mixer.clipAction(clip);
+    action.reset().setLoop(THREE.LoopRepeat, Infinity).setEffectiveWeight(1).play();
+    slot.embeddedAction = action;
+    if (slot.id === this.activeSlotId) {
+      useStudioStore.getState().setClipDuration(clip.duration);
+    }
   }
 
   private playSlotEmbeddedClip(slot: ModelSlotInstance, index: number): void {
@@ -735,6 +1125,11 @@ export class StudioEngine {
   }
 
   private applyAnimationToSlot(slot: ModelSlotInstance, animId: AnimationId): void {
+    if (animId === 'external' && slot.activeExternalAnimId) {
+      this.playSlotExternalAnimation(slot, slot.activeExternalAnimId);
+      return;
+    }
+
     const targetAnim: AnimationId =
       animId === 'original' && slot.loaded.animations.length === 0 ? 'idle' : animId;
     slot.animation = targetAnim;
@@ -753,7 +1148,7 @@ export class StudioEngine {
 
   private updateClipDurationForSlot(slot: ModelSlotInstance): void {
     const st = useStudioStore.getState();
-    if (slot.animation === 'original' && slot.embeddedAction) {
+    if ((slot.animation === 'original' || slot.animation === 'external') && slot.embeddedAction) {
       st.setClipDuration(slot.embeddedAction.getClip().duration);
     } else {
       st.setClipDuration(slot.poseDriver?.getClipDuration(slot.animation) ?? 1.0);
@@ -816,10 +1211,16 @@ export class StudioEngine {
         mesh.material = orig;
         const list = Array.isArray(orig) ? orig : [orig];
         list.forEach((raw) => {
-          const std = raw as THREE.MeshStandardMaterial;
-          if (!std) return;
-          std.envMapIntensity = envIntensity;
-          if (std.color) std.color.copy(tint);
+          const std = raw as THREE.MeshStandardMaterial & { isMToonMaterial?: boolean };
+          if (!std || std.isMToonMaterial) return;
+          if ('envMapIntensity' in std) {
+            std.envMapIntensity = envIntensity;
+          }
+          if (std.color) {
+            const baseCol = slot.originalColors.get(raw);
+            if (baseCol) std.color.copy(baseCol).multiply(tint);
+            else std.color.copy(tint);
+          }
         });
       }
     });
@@ -880,6 +1281,25 @@ export class StudioEngine {
       this.rimLight.color.set('#dbeafe');
       this.rimLight.intensity = 1.2;
       this.renderer.toneMappingExposure = 1.1;
+    }
+
+    const rimHandles = [this.sofiaHandle?.rimUniforms, this.sofiaProxyHandle?.rimUniforms];
+    for (const u of rimHandles) {
+      if (!u) continue;
+      if (preset === 'atardecer') {
+        u.uRimColor.value.set('#ffbe7b');
+        u.uRimStrength.value = 1.28;
+        this.sofiaBaseWarmGlow = 0.85;
+      } else if (preset === 'dramatico') {
+        u.uRimColor.value.set('#7dd3fc');
+        u.uRimStrength.value = 1.1;
+        this.sofiaBaseWarmGlow = 0.14;
+      } else {
+        u.uRimColor.value.set('#ffe2c6');
+        u.uRimStrength.value = 0.65;
+        this.sofiaBaseWarmGlow = 0.22;
+      }
+      u.uWarmGlow.value = this.sofiaBaseWarmGlow;
     }
   }
 
@@ -983,7 +1403,9 @@ export class StudioEngine {
       const prevMode = store.materialMode;
       this.syncSlotMaterials(slot, 'original', store.envIntensity, store.tintColor);
       const safeName = slot.label.toLowerCase().replace(/[^a-z0-9]+/gi, '_') || 'personaje';
-      await exportCharacterGLB(slot.loaded.rootWrapper, slot.loaded.animations, `${safeName}.glb`);
+      const retargetedClips = Array.from(slot.retargetedCache.values());
+      const allClips = [...slot.loaded.animations, ...retargetedClips];
+      await exportCharacterGLB(slot.loaded.rootWrapper, allClips, `${safeName}.glb`);
       slot.lastMaterialKey = '';
       this.syncSlotMaterials(slot, prevMode, store.envIntensity, store.tintColor);
       store.showToast(`"${safeName}.glb" exportado`, 'success');
@@ -1037,6 +1459,7 @@ export class StudioEngine {
   private tick(): void {
     if (this.isDisposed) return;
     const dt = Math.min(this.clock.getDelta(), 0.05);
+    this.elapsedTime += dt;
     const st = useStudioStore.getState();
 
     this.applyLighting(st.lighting);
@@ -1115,7 +1538,7 @@ export class StudioEngine {
       // Animation or Game Mode
       if (isActive && st.gameMode) {
         this.updateGameMode(slot, dt, st.speed);
-      } else if (slot.animation === 'original' && slot.mixer && slot.embeddedAction) {
+      } else if ((slot.animation === 'original' || slot.animation === 'external') && slot.mixer && slot.embeddedAction) {
         const dur = Math.max(slot.embeddedAction.getClip().duration, 0.001);
         if (isActive && st.scrubTarget !== null) {
           slot.embeddedAction.time = st.scrubTarget * dur;
@@ -1162,6 +1585,35 @@ export class StudioEngine {
           slot.anchor.getWorldQuaternion(_scratchQuat);
           applyDampedLookAt(slot.poseDriver.bones.Head, this.camera.position, _scratchQuat, gazeW);
         }
+      }
+
+      // Tick native @pixiv/three-vrm spring bones, constraints, lookAt & expressions
+      if (slot.vrm) {
+        slot.vrm.update(dt);
+      }
+
+      // Tick modified Sofia proxy (81/81 bones untouched, additive hair sway, blink, smile & Golden Hour Glow)
+      if (slot.id === 'sofia' && this.sofiaProxyHandle) {
+        const camDist = this.camera.position.distanceTo(slot.anchor.position);
+        const closeness = THREE.MathUtils.clamp(1 - (camDist - 1.0) / 2.2, 0, 1);
+        this.sofiaProxyHandle.rimUniforms.uWarmGlow.value = THREE.MathUtils.clamp(
+          this.sofiaBaseWarmGlow + closeness * 0.35,
+          0,
+          1.15,
+        );
+        this.sofiaProxyHandle.update(dt, this.elapsedTime, closeness);
+      }
+
+      // Tick procedural Sofia fallback comparison slot
+      if (slot.id === 'sofia-stylized' && this.sofiaHandle) {
+        const camDist = this.camera.position.distanceTo(slot.anchor.position);
+        const closeness = THREE.MathUtils.clamp(1 - (camDist - 1.0) / 2.2, 0, 1);
+        this.sofiaHandle.rimUniforms.uWarmGlow.value = THREE.MathUtils.clamp(
+          this.sofiaBaseWarmGlow + closeness * 0.35,
+          0,
+          1.15,
+        );
+        this.sofiaHandle.update(dt, this.elapsedTime, closeness);
       }
     });
 
@@ -1254,6 +1706,10 @@ export class StudioEngine {
 
     this.slots.forEach((s) => this.disposeSlotInstance(s));
     this.slots = [];
+    this.sofiaHandle?.dispose();
+    this.sofiaHandle = null;
+    this.sofiaProxyHandle?.dispose();
+    this.sofiaProxyHandle = null;
 
     this.transformControls.dispose();
     this.orbit.dispose();

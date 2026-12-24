@@ -30,6 +30,10 @@ export default function App() {
     void engineRef.current?.importExternalFiles(files);
   }, []);
 
+  const handleImportAnimations = useCallback((files: File[]) => {
+    void engineRef.current?.importAnimationFiles(files);
+  }, []);
+
   const handleRemoveSlot = useCallback((slotId: string) => {
     engineRef.current?.removeSlot(slotId);
   }, []);
@@ -128,7 +132,7 @@ export default function App() {
         </div>
       )}
 
-      <AnimationsDrawer />
+      <AnimationsDrawer onImportAnimations={handleImportAnimations} />
       <CompareTableModal onImportFiles={handleImportFiles} onRemoveSlot={handleRemoveSlot} />
       <ControlDock onExportJSON={handleExportJSON} />
       <GuideModal />

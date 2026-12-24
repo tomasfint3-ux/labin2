@@ -101,11 +101,11 @@ export function TopBar({ onImportFiles, onExportGLB }: TopBarProps) {
         <input
           ref={fileInputRef}
           type="file"
-          accept=".glb,.gltf"
+          accept=".glb,.gltf,.fbx,.vrm,.zip,.png,.jpg,.jpeg,.webp"
           multiple
           onChange={handleFileChange}
           className="hidden"
-          aria-label="Agregar uno o varios modelos GLB o GLTF"
+          aria-label="Agregar uno o varios modelos GLB, GLTF, FBX, VRM o ZIP"
         />
 
         <button
@@ -140,7 +140,7 @@ export function TopBar({ onImportFiles, onExportGLB }: TopBarProps) {
           className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 text-xs font-medium whitespace-nowrap text-white shadow-sm transition-colors hover:bg-blue-600 focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:outline-none"
         >
           <Upload className="h-3.5 w-3.5" />
-          <span>Agregar GLB</span>
+          <span>Agregar modelo</span>
         </button>
 
         <button

@@ -1,0 +1,139 @@
+/**
+ * REFERENCIA R3F CORREGIDA (NO importada en el build actual hasta que valides instalar R3F/Drei/three-vrm).
+ *
+ * Correcciones técnicas aplicadas:
+ * 1) VRM se carga con @pixiv/three-vrm (VRMLoaderPlugin registrado en GLTFLoader), NO con useGLTF plano.
+ * 2) Parenting correcto del skeleton: cada SkinnedMesh de outfit se adjunta directamente al MISMO nodo
+ *    padre que contiene los huesos del armature (armatureRoot.add(outfitMesh)), NO en un <group> suelto,
+ *    y se vincula al skeleton compartido (`mesh.bind(bodyMesh.skeleton, bodyMesh.bindMatrix)`).
+ * 3) Retarget Mixamo ↔ VRM: remapMixamoClipToVRM transforma "mixamorig:LeftArm.quaternion" → hueso
+ *    humanoide normalizado de VRM antes de reproducir con AnimationMixer / useAnimations.
+ * 4) Spring bones NATIVOS de VRM actualizados en useFrame via `vrm.update(delta)`.
+ */
+
+import { useEffect, useMemo, useRef } from 'react';
+import { useFrame, useLoader } from '@react-three/fiber';
+import { useGLTF } from '@react-three/drei';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { VRMLoaderPlugin, type VRM } from '@pixiv/three-vrm';
+import * as THREE from 'three';
+import { remapMixamoClipToVRM } from '../retargetMixamoVrm';
+import type { SofiaMorphPreset, SofiaOutfitId } from '../types';
+
+interface SofiaR3FProps {
+  vrmUrl: string;
+  outfitUrl?: string;
+  outfitId: SofiaOutfitId;
+  mixamoAnimUrl: string;
+  morphs: SofiaMorphPreset;
+  partnerWorldPos?: THREE.Vector3;
+}
+
+export function SofiaCharacterR3F({
+  vrmUrl,
+  outfitUrl,
+  outfitId,
+  mixamoAnimUrl,
+  morphs,
+  partnerWorldPos,
+}: SofiaR3FProps) {
+  const mixerRef = useRef<THREE.AnimationMixer | null>(null);
+
+  // 1) Carga VRM real con VRMLoaderPlugin (@pixiv/three-vrm)
+  const gltf = useLoader(GLTFLoader, vrmUrl, (loader) => {
+    loader.register((parser) => new VRMLoaderPlugin(parser));
+  });
+  const vrm = gltf.userData.vrm as VRM;
+
+  // 2) Localiza body_base, su skeleton compartido y el nodo raíz real que contiene los huesos
+  const { bodyMesh, armatureParent } = useMemo(() => {
+    let found: THREE.SkinnedMesh | null = null;
+    vrm.scene.traverse((obj) => {
+      if (!found && (obj as THREE.SkinnedMesh).isSkinnedMesh && obj.name === 'body_base') {
+        found = obj as THREE.SkinnedMesh;
+      }
+    });
+    // Fallback al primer SkinnedMesh si el VRM usa otro nombre
+    if (!found) {
+      vrm.scene.traverse((obj) => {
+        if (!found && (obj as THREE.SkinnedMesh).isSkinnedMesh) found = obj as THREE.SkinnedMesh;
+      });
+    }
+    return {
+      bodyMesh: found as THREE.SkinnedMesh | null,
+      armatureParent: (found as THREE.SkinnedMesh | null)?.parent ?? vrm.scene,
+    };
+  }, [vrm]);
+
+  // 3) Parenting CORRECTO de outfit: hijo DIRECTO de `armatureParent` (sibling del skeleton)
+  const outfitGltf = useGLTF(outfitUrl ?? vrmUrl);
+  useEffect(() => {
+    if (!outfitUrl || outfitId === 'none' || !bodyMesh || !armatureParent) return;
+    const attached: THREE.SkinnedMesh[] = [];
+
+    outfitGltf.scene.traverse((obj) => {
+      if (!(obj as THREE.SkinnedMesh).isSkinnedMesh) return;
+      const src = obj as THREE.SkinnedMesh;
+      const cloned = new THREE.SkinnedMesh(src.geometry, src.material);
+      cloned.name = `outfit_${src.name}`;
+      cloned.castShadow = true;
+      cloned.receiveShadow = true;
+      cloned.frustumCulled = false;
+
+      // Crítico: añadir al MISMO nodo padre del skeleton y compartir bindMatrix
+      armatureParent.add(cloned);
+      cloned.bind(bodyMesh.skeleton, bodyMesh.bindMatrix);
+      attached.push(cloned);
+    });
+
+    return () => {
+      attached.forEach((m) => m.removeFromParent());
+    };
+  }, [outfitGltf.scene, outfitUrl, outfitId, bodyMesh, armatureParent]);
+
+  // 4) Remap Mixamo ("mixamorig:*") → VRM humanoid bones
+  const animGltf = useGLTF(mixamoAnimUrl);
+  useEffect(() => {
+    if (!vrm?.humanoid || animGltf.animations.length === 0) return;
+    const mixer = new THREE.AnimationMixer(vrm.scene);
+    mixerRef.current = mixer;
+
+    const remapped = remapMixamoClipToVRM(animGltf.animations[0], vrm.humanoid, {
+      hipsHeightScale: 1.5 / 1.8,
+      inPlace: true,
+    });
+    const action = mixer.clipAction(remapped);
+    action.reset().setLoop(THREE.LoopRepeat, Infinity).play();
+
+    return () => {
+      mixer.stopAllAction();
+      mixerRef.current = null;
+    };
+  }, [vrm, animGltf.animations]);
+
+  // 5) Sincronización de expresiones / Shape Keys en VRM
+  useEffect(() => {
+    if (!vrm?.expressionManager) return;
+    vrm.expressionManager.setValue('blinkLeft', morphs.blink_L);
+    vrm.expressionManager.setValue('blinkRight', morphs.blink_R);
+    vrm.expressionManager.setValue('happy', morphs.smile_soft);
+  }, [vrm, morphs]);
+
+  // 6) Loop de frame: AnimationMixer + presencia emocional + VRM SpringBones NATIVOS
+  useFrame((_state, delta) => {
+    const dt = Math.min(delta, 0.05);
+    mixerRef.current?.update(dt);
+
+    // Presencia emocional coop local: sonrisa suave cuando el Jugador 2 está cerca
+    if (partnerWorldPos && vrm?.expressionManager) {
+      const dist = vrm.scene.position.distanceTo(partnerWorldPos);
+      const warm = THREE.MathUtils.clamp(1 - (dist - 1.2) / 3.0, 0, 1);
+      vrm.expressionManager.setValue('happy', Math.max(morphs.smile_soft, warm * 0.65));
+    }
+
+    // Actualiza Spring Bones nativos (flequillo, melena, aretes) y expresiones
+    vrm?.update(dt);
+  });
+
+  return <primitive object={vrm.scene} />;
+}
